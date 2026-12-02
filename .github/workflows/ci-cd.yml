@@ -1,0 +1,83 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-deploy-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Build Docker image
+        run: docker build -t cicd-app:latest ./app
+
+      - name: Terraform init
+        working-directory: terraform
+        run: terraform init
+
+      - name: Terraform validate
+        working-directory: terraform
+        run: terraform validate
+
+      - name: Terraform apply
+        working-directory: terraform
+        run: terraform apply -auto-approve
+
+      - name: Show deployed infrastructure
+        working-directory: terraform
+        run: |
+          terraform state list
+          terraform output
+          docker ps
+          docker network inspect cicd-net --format '{{range .Containers}}{{.Name}} {{end}}'
+
+      - name: Wait for app to be ready
+        run: |
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:8080/health; then
+              echo ""
+              echo "app is up"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "app didn't come up after 60s, printing logs"
+          docker logs cicd-app
+          exit 1
+
+      - name: Test application
+        run: |
+          echo "Health check:"
+          curl -sf http://localhost:8080/health
+          echo ""
+
+          echo "First request:"
+          FIRST=$(curl -sf http://localhost:8080/)
+          echo "$FIRST"
+
+          echo "Second request:"
+          SECOND=$(curl -sf http://localhost:8080/)
+          echo "$SECOND"
+
+          V1=$(echo "$FIRST" | jq .visits)
+          V2=$(echo "$SECOND" | jq .visits)
+
+          # the counter only goes up if the app can write to redis
+          if [ "$V2" -eq $((V1 + 1)) ]; then
+            echo "PASS: counter went from $V1 to $V2, so the app is talking to redis"
+          else
+            echo "FAIL: counter should be $((V1 + 1)) but it's $V2"
+            exit 1
+          fi
